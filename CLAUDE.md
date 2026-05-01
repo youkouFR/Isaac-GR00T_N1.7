@@ -1,29 +1,19 @@
-# CLAUDE.md — Isaac GR00T N1.7
+# AGENTS.md — Isaac GR00T N1.7
 
-## Project overview
+## Setup
 
-Isaac GR00T N1.7 is an open vision-language-action (VLA) model for generalized humanoid robot skills.
-The repo contains the model, training pipeline, evaluation harness, and deployment tooling.
+- **Clone with git-lfs:** `sudo apt install git-lfs && git lfs install` before cloning. The `demo_data/` parquet files require it.
+- **Install:** `uv sync --python 3.10 --all-extras`
+- **Verify:** `uv run python -c "import gr00t; print('GR00T installed successfully')"`
 
-- **Language:** Python 3.10 (dGPU, Orin); Python 3.12 (Thor, DGX Spark — see deployment dir)
-- **Package manager:** [uv](https://docs.astral.sh/uv/)
-- **Build system:** setuptools (see `pyproject.toml`)
-- **CI:** internal GitLab CI (`.gitlab-ci.yml` + includes under `ci/`, not shipped to the public GitHub EA repo); public GitHub Actions (`.github/workflows/`)
-
-## Quick-start commands
+## Lint, Build, Test
 
 ```bash
-# Install (dev mode with all extras)
-uv sync --all-extras
+# Lint + format check (also pre-commit hook)
+ruff check . && ruff format --check .
 
-# Lint and format (uses ruff via pre-commit)
-pre-commit run --all-files
-
-# Run CPU tests
+# CPU tests (GPU tests require --m gpu)
 python -m pytest tests/ -m "not gpu" -v --timeout=300
-
-# Run GPU tests
-python -m pytest tests/ -m gpu -v --timeout=300
 
 # Build package
 uv build
@@ -32,49 +22,42 @@ uv build
 uv lock --locked
 ```
 
-## Code style
+Order: lint → typecheck → test (lint and typecheck run separately in CI via `ruff check` and `ruff format --check`).
 
-- Formatter: `ruff format` (double quotes, spaces, line-length 100)
-- Linter: `ruff check` with rules E, F, I (ignores E501)
-- Config lives in `pyproject.toml` under `[tool.ruff]`
-- Run `pre-commit run --all-files` before committing
+## Platform Gotchas
 
-## Directory layout
+- **CUDA 13.x (Thor, Spark):** PyTorch 2.7 pins Triton 3.3.1 which doesn't support CUDA major version 13. Run once: `uv run bash scripts/patch_triton_cuda13.sh`
+- **GB300 (sm_103):** Triton 3.3.1 doesn't support sm_103. Use PyTorch eager mode or TensorRT inference instead.
+- **aarch64 (Thor, Orin, Spark):** `torchcodec` is the only supported video backend. `install_deps.sh` auto-installs a prebuilt wheel; a `NotImplementedError` from video means it failed.
+- **flash-attn on every `uv run`:** Normal — `uv` re-validates the cached wheel URL. The wheel is already cached locally. Suppress by removing the URL entry from `pyproject.toml` after install (but then `uv lock` will rebuild from source).
+- **CUDA_HOME unset during fine-tune:** `bash scripts/deployment/dgpu/install_deps.sh` once, or `export CUDA_HOME=/usr/local/cuda`.
 
-```
-gr00t/              # Main package
-  configs/          #   Training, data, and model configs
-  data/             #   Data loading, embodiment tags, dataset processing
-  eval/             #   Evaluation (run_gr00t_server.py)
-  experiment/       #   Training pipeline (launch_finetune.py, trainer.py)
-  model/            #   Model architecture (N1.7, base, modules)
-  policy/           #   Policy inference (Gr00tPolicy, server/client)
-examples/           # Per-embodiment example configs and READMEs
-scripts/            # Deployment, conversion, and utility scripts
-  deployment/       #   Platform install scripts (dgpu, orin, thor, spark)
-tests/              # pytest suite (markers: gpu, not gpu)
-getting_started/    # User-facing guides and notebooks
-```
+## Entry Points
 
-## Key entry points
+- Fine-tune: `bash examples/finetune.sh` with args or directly:
+  - Single GPU: `CUDA_VISIBLE_DEVICES=0 uv run python gr00t/experiment/launch_finetune.py ...`
+  - Multi-GPU: `uv run torchrun --nproc_per_node=N ... gr00t/experiment/launch_finetune.py ...`
+- Inference server: `uv run python gr00t/eval/run_gr00t_server.py --model-path <path> --embodiment-tag <tag>`
+- Open-loop eval: `uv run python gr00t/eval/open_loop_eval.py --dataset-path <path> --embodiment-tag <tag> --model-path <path>`
+- Standalone inference: `uv run python scripts/deployment/standalone_inference_script.py ...`
 
-- **Fine-tune:** `bash examples/finetune.sh --base-model-path <path> --dataset-path <path> --embodiment-tag <tag> --output-dir <dir>`
-- **Inference server:** `python gr00t/eval/run_gr00t_server.py --model-path <path> --embodiment-tag <tag>`
-- **ONNX export:** `python scripts/deployment/export_onnx_n1d7.py`
-- **TensorRT build:** `python scripts/deployment/build_trt_pipeline.py`
-- **Benchmark:** `python scripts/deployment/benchmark_inference.py`
+## Data & Model Quirks
 
-## Testing
+- **LIBERO checkpoints** use nested folder structure in HuggingFace. `--model-path` doesn't support nested paths — download first with `uv run hf download nvidia/GR00T-N1.7-LIBERO --include "libero_10/*" --local-dir checkpoints/GR00T-N1.7-LIBERO`, then pass `checkpoints/GR00T-N1.7-LIBERO/libero_10`.
+- **Embodiment tags** are case-insensitive. The tag determines modality config (state/action keys, normalization).
+- **Demo datasets** live in `demo_data/` (droid_sample, libero_demo, cube_to_bowl_5, etc.) — no download needed.
+- **`--state_dropout_prob`** controls state input dropout during training (default CLI: 0.2). Benchmark scripts override this per suite: LIBERO 10-Long 0.2, SimplerEnv Bridge 0.8, SimplerEnv Fractal 0.5. Adjust based on proprioceptive state reliance.
 
-- Test markers: `gpu` (requires GPU), default is CPU-safe
-- Fixtures live in `tests/fixtures/` and `demo_data/`
-- CI runs CPU and GPU tests in separate jobs with 300s timeout
+## Architecture Notes
 
-## Deployment platforms
+- Sim benchmark env_name prefix and `EmbodimentTag` value often differ. Example: `"libero_sim"` maps to `EmbodimentTag.LIBERO_PANDA`. Don't assume they match. Register new benchmarks in `gr00t/eval/sim/env_utils.py` (`ENV_PREFIX_TO_EMBODIMENT_TAG`).
+- `--dataset-path <DATASET_PATH>` (without `--model-path`) on the policy server acts as `ReplayPolicy` — replays recorded actions from the dataset for environment debugging.
+- `PYTHONPATH: .` is set in CI and required for imports (`tests/` is appended via `pyproject.toml [tool.pytest.ini_options]`).
 
-- **dGPU (H100, A100, RTX):** CUDA 12.8 — install via `scripts/deployment/dgpu/install_deps.sh`, container via top-level `docker/Dockerfile` (supports x86_64 and aarch64)
-- **Jetson Orin:** CUDA 12.6 — install via `scripts/deployment/orin/install_deps.sh`, container via `scripts/deployment/orin/Dockerfile`
-- **Jetson Thor:** CUDA 13.0 — install via `scripts/deployment/thor/install_deps.sh`, container via `scripts/deployment/thor/Dockerfile`
-- **DGX Spark:** CUDA 13.0 — install via `scripts/deployment/spark/install_deps.sh`, container via `scripts/deployment/spark/Dockerfile`
+## Package & Dependency Notes
 
-Each Jetson/Spark platform ships an `activate_*.sh` helper (`scripts/activate_orin.sh`, `scripts/activate_spark.sh`, `scripts/activate_thor.sh`) that exports platform-specific library paths. For dGPU, the standard `source .venv/bin/activate` is sufficient.
+- Python 3.10 on dGPU/Orin; Python 3.12 on Thor/Spark.
+- DeepSpeed has no aarch64 Linux wheel; excluded by `platform_machine` marker in pyproject.toml.
+- `tensorrt-cu12` for x86_64, `tensorrt-cu13` for aarch64.
+- `ruff` rules: E, F, I (ignores E501). Config in `pyproject.toml [tool.ruff]`.
+- **No pre-commit config file** shipped — CI runs `ruff check` and `ruff format --check` directly. Run these before committing.
