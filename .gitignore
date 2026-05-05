@@ -32,3 +32,7 @@ offline_open_loop_eval_plots/
 /models
 /data
 /output
+/G1_dex3_output
+__pycache__/
+/wandb
+/gr00t.egg-info
